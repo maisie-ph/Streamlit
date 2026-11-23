@@ -1,0 +1,45 @@
+1. Purpose
+After the first sampling stage, some risk flags can be under-represented in the sample compared with the population. The adjustment adds pairs to the sample until every flag is properly represented, with as few added pairs as reasonable. There is a main method and a fallback for small populations, where the main method would end up sampling everything.
+The Risk IRC team is asked to validate the principle of both methods and the points in section 6.
+2. Place in the pipeline
+US_6 is used when a flag fails the representation check, and US_6.1 only when US_6 ends with every pair of the population in the sample.
+
+Both methods start from the sample of the first stage and only add pairs. No pair is ever removed.
+3. Key notions
+Notion
+Meaning
+Flag
+A risk indicator attached to a pair.
+Combination
+The set of flags of a pair.
+Sub-stratum
+A combination crossed with the country risk (0 or 1). Pairs are drawn sub-stratum by sub-stratum.
+Number of red flags
+The number of flags in the combination. More flags means a riskier combination.
+Share
+For a flag: its pairs divided by all pairs, in the population (population share) and in the sample (sample share).
+4. When is a flag well represented?
+A flag is well represented when its sample share is significantly above its population share. The test is one-sided at 5 %, and the lower bound of the 95 % confidence interval must also be above the population share. Rare flags use an exact binomial test and a Jeffreys interval. A flag whose pairs are all in the sample counts as represented. These are the tests of the representation check (US_5).
+5. Principle of the two methods
+5.1 Main method (US_6): top up by sub-stratum
+1.  Check every flag with the representation test.
+2.  Among the sub-strata of the failing flags that still have unsampled pairs, take those with the most red flags, the riskiest combinations. A tie is drawn at random. The failing flag found in that sub-stratum is treated first.
+3.  For that flag, draw pairs at random from the sub-strata containing it, from the most red flags to the fewest, taking only the pairs needed for the flag to pass.
+4.  Avoid relative under-sampling: a sub-stratum is not used if the pairs added would make another flag fail that passes today. Another sub-stratum is chosen. If every option harms a flag, the least harmful one is used and the harmed flag is repaired afterwards.
+5.  Repeat until no flag fails, then confirm with the representation check.
+6.  Every decision is logged. Random draws use a fixed seed, so a run can be reproduced.
+5.2 Fallback (US_6.1): when everything would be sampled
+On a small population, a significant excess of a rare flag can only be reached by taking all its pairs, and the sample grows until it is the whole population. The fallback then replaces the statistical target by a weaker one.
+1.  Restart from the original sample.
+2.  Order the flags from the fewest pairs in the population to the most. The order never changes.
+3.  For each flag, add pairs until its sample share is at least its population share. The statistical test does not have to pass at this step.
+4.  Choose sub-strata as in the main method: most red flags first, ties drawn at random.
+5.  Never harm another flag: a sub-stratum that would push a flag at or above its population share below it is not used at all, and another one is tried.
+6.  If no sub-stratum can supply pairs without harming a flag, that flag is left as it is and the next flag is treated.
+7.  The result is a more balanced sample, not necessarily one that passes the statistical test.
+6. Points for the reviewers
+1.  Targeted additions. The adjusted sample is no longer a pure random draw. If it is used to extrapolate to the population, the added pairs need weights or a separate treatment.
+2.  The criterion asks for over-representation. The tests take the population share as known, ignore the finite population and the stratified design, and apply no correction for testing several flags at once.
+3.  Small populations. The main method can end with a census. The fallback target is weaker than the statistical test. A cap on the share of the population that may be sampled, or another rule below a minimum size, would be a methodology decision.
+4.  Definitions in the fallback. Harm means a flag at or above its population share falling below it. Flags that start below it are not protected. A flag that cannot be reached is skipped and not retried.
+5.  Traceability and testing. Every decision and every added pair is logged, and the representation check is run before and after. All tests so far used synthetic data.
