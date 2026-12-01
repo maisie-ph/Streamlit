@@ -1,67 +1,96 @@
-"""streamlit run app.py   -   PSP -> account (name or number) -> graph of its connections."""
+"""streamlit run app.py"""
 import duckdb
 import streamlit as st
 import streamlit.components.v1 as components
 from pyvis.network import Network
 
-# ---- EDIT THIS BLOCK ---------------------------------------------------------------------------
-DATA = "data/transactions/*.parquet"   # one row per transaction (Parquet, or a glob of Parquet files)
-PSP = "psp"                            # PSP of the transaction
-SRC_ACC, SRC_NAME = "src_account", "src_name"
-DST_ACC, DST_NAME = "dst_account", "dst_name"
-AMOUNT = "amount"
-MAX_EDGES = 500                        # never draw more than this
-# -------------------------------------------------------------------------------------------------
+from useful_functions import timeline
+from useful_functions.colors import MODES
 
-con = duckdb.connect()  # DuckDB reads the Parquet files in place: nothing is loaded in memory
-con.execute(f"CREATE VIEW tx AS SELECT * FROM read_parquet('{DATA}', hive_partitioning=true)")
-
-
-@st.cache_data(show_spinner=False)
-def sql(query, params=()):
-    return con.execute(query, list(params)).fetchall()
-
+MAX_NODES = 500   # the graph stops growing beyond this, so the browser never gets overloaded
+NEW_EDGE = "#2ca02c"   # connections that appear in the last month shown (evolution mode)
 
 st.set_page_config(page_title="Network", layout="wide")
 st.title("Network")
 
-psp = st.selectbox("PSP", [r[0] for r in sql(f"SELECT DISTINCT {PSP} FROM tx ORDER BY 1")])
+
+@st.cache_resource
+def con():
+    return duckdb.connect("network.duckdb", read_only=True)
+
+
+@st.cache_data(show_spinner=False)
+def sql(query, params=()):
+    return con().execute(query, list(params)).fetchall()
+
+
+# 1. PSP
+psp = st.selectbox("PSP", [r[0] for r in sql("SELECT DISTINCT psp FROM accounts ORDER BY 1")])
+
+# 2. account (name or number)
 text = st.text_input("Account name or number (part of it)")
-accounts = sql(
-    f"SELECT {SRC_ACC}, ANY_VALUE({SRC_NAME}), COUNT(*) n FROM tx "
-    f"WHERE {PSP} = ? AND ({SRC_ACC} ILIKE ? OR {SRC_NAME} ILIKE ?) GROUP BY 1 ORDER BY n DESC LIMIT 50",
-    (psp, f"%{text}%", f"%{text}%"),
-)
-if not accounts:
-    st.info("No account found.")
+found = sql("SELECT account, name FROM accounts WHERE psp = ? AND (account ILIKE ? OR name ILIKE ?) ORDER BY name LIMIT 100",
+            (psp, f"%{text}%", f"%{text}%"))
+if not found:
+    st.info("No account found for this PSP.")
     st.stop()
-account = st.selectbox("Account", [a[0] for a in accounts], format_func=lambda a: f"{dict((x[0], x[1]) for x in accounts)[a]} - {a}")
-hops = st.slider("Hops", 1, 3, 1)
+account = st.selectbox("Account", [a for a, _ in found], format_func=lambda a: f"{dict(found)[a]} - {a}")
 
-# one row per connection (src, dst), expanded hop by hop
-seen, frontier, edges = {account}, {account}, {}
-for _ in range(hops):
-    if not frontier or len(edges) >= MAX_EDGES:
-        break
-    ph = ",".join("?" * len(frontier))
-    rows = sql(
-        f"SELECT {SRC_ACC}, ANY_VALUE({SRC_NAME}), {DST_ACC}, ANY_VALUE({DST_NAME}), COUNT(*), SUM({AMOUNT}) FROM tx "
-        f"WHERE {SRC_ACC} IN ({ph}) OR {DST_ACC} IN ({ph}) GROUP BY {SRC_ACC}, {DST_ACC} ORDER BY 6 DESC LIMIT {MAX_EDGES}",
-        tuple(frontier) * 2,
-    )
-    new = set()
-    for s, sn, d, dn, n, amt in rows:
-        edges[(s, d)] = (sn, dn, n, amt)
-        new |= {s, d} - seen
-    seen |= new
-    frontier = new
-edges = dict(list(edges.items())[:MAX_EDGES])
-if len(edges) >= MAX_EDGES:
-    st.warning(f"Graph limited to the {MAX_EDGES} biggest connections (by amount).")
+# 3. time
+all_months = [r[0] for r in sql("SELECT DISTINCT month FROM edges ORDER BY 1")]
+start, end = timeline.period_slider(all_months)
+months = [m for m in all_months if start <= m <= end]
+last = timeline.evolution_slider(months)
 
-net = Network(height="700px", width="100%", directed=True, cdn_resources="in_line")
-for (s, d), (sn, dn, n, amt) in edges.items():
+# 4. graph: every direct and indirect connection inside the period (walk outwards until nothing new, or MAX_NODES)
+nodes, frontier, edges, capped = {account}, {account}, {}, False
+hops, level = {account: 0}, 0
+while frontier and not capped:
+    marks = ",".join("?" * len(frontier))
+    rows = sql(f"SELECT src_account, ANY_VALUE(src_name), dst_account, ANY_VALUE(dst_name), SUM(n_tx), SUM(amount), MIN(month) "
+               f"FROM edges WHERE month BETWEEN ? AND ? AND (src_account IN ({marks}) OR dst_account IN ({marks})) "
+               f"GROUP BY src_account, dst_account", (start, last, *sorted(frontier), *sorted(frontier)))
+    frontier, level = set(), level + 1
+    for s, sn, d, dn, n, amt, first in rows:
+        edges[(s, d)] = (sn, dn, n, amt, first)
+        for x in (s, d):
+            if x not in nodes:
+                if len(nodes) >= MAX_NODES:
+                    capped = True
+                else:
+                    nodes.add(x)
+                    hops[x] = level
+                    frontier.add(x)
+edges = {k: v for k, v in edges.items() if k[0] in nodes and k[1] in nodes}
+if not edges:
+    st.info("This account has no transaction in the selected period.")
+    st.stop()
+if capped:
+    st.warning(f"This account is connected to more than {MAX_NODES} accounts: the graph is cut at {MAX_NODES}.")
+
+# what the colour rules need to know about each account
+marks = ",".join("?" * len(nodes))
+psps = {}
+for acc, p in sql(f"SELECT account, psp FROM accounts WHERE account IN ({marks})", tuple(sorted(nodes))):
+    psps.setdefault(acc, set()).add(p)
+amount = {}
+for (s_, d_), (_, _, _, amt, _) in edges.items():
+    amount[s_] = amount.get(s_, 0) + amt
+    amount[d_] = amount.get(d_, 0) + amt
+info = {a: {"psp": psps.get(a, set()), "hops": hops[a], "amount": amount.get(a, 0), "is_chosen": a == account} for a in nodes}
+ctx = {"psp": psp, "max_amount": max(amount.values(), default=0)}
+
+mode = st.radio("Colour nodes by", list(MODES), horizontal=True)
+colour_of, legend = MODES[mode]
+st.caption(f"{len(nodes):,} accounts, {len(edges):,} connections, {start:%Y-%m} to {last:%Y-%m} | {legend} | black border = searched account"
+           + (f" | green edge = new in {last:%Y-%m}" if last > start else ""))
+
+net = Network(height="720px", width="100%", directed=True, cdn_resources="in_line")
+for (s, d), (sn, dn, n, amt, first) in edges.items():
     for acc, name in ((s, sn), (d, dn)):
-        net.add_node(acc, label=str(name), title=f"{name}<br>{acc}", color="#e4572e" if acc == account else "#4c78a8")
-    net.add_edge(s, d, title=f"{n:,} transactions, {amt:,.0f}", value=float(amt))
-components.html(net.generate_html(), height=720)
+        net.add_node(acc, label=str(name), title=f"{name}<br>{acc}<br>PSP: {', '.join(sorted(psps.get(acc, [])))}",
+                     color={"background": colour_of(info[acc], ctx), "border": "#000000" if acc == account else colour_of(info[acc], ctx)},
+                     borderWidth=5 if acc == account else 1)
+    is_new = last > start and first == last
+    net.add_edge(s, d, title=f"{n:,} transactions, {amt:,.0f}", value=float(amt), color=NEW_EDGE if is_new else None)
+components.html(net.generate_html(), height=740)
