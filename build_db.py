@@ -21,10 +21,28 @@ COLUMNS = {                           # your column name  ->  standard name (lef
 }
 # -------------------------------------------------------------------------------------------------
 
-lf = pl.scan_csv(SOURCE, infer_schema_length=10000) if SOURCE.endswith(".csv") else pl.scan_parquet(SOURCE)
+TEXT = ["psp", "orig_psp", "dst_psp", "sample"]               # read as text, whatever they look like, then interpreted below
+your = {std: yours for yours, std in COLUMNS.items()}
+lf = (pl.scan_csv(SOURCE, infer_schema_length=10000, schema_overrides={your[c]: pl.String for c in TEXT})
+      if SOURCE.endswith(".csv") else pl.scan_parquet(SOURCE))
 lf = lf.select(list(COLUMNS)).rename(COLUMNS)
+
+# what the PSP and sample columns contain: printed so a wrong format is easy to spot
+print("Values found in your file (most frequent first):")
+for c in TEXT:
+    top = (lf.select(pl.col(c).cast(pl.String).alias("v")).group_by("v").len().sort("len", descending=True).head(6).collect())
+    print(f"  {your[c]:>12}: " + ", ".join(f"{'(empty)' if v is None else repr(v)} x{n:,}" for v, n in top.iter_rows()))
 date = pl.col("date").str.to_date(strict=False) if lf.collect_schema()["date"] == pl.String else pl.col("date").cast(pl.Date)
-flag = lambda c: pl.col(c).cast(pl.String).str.strip_chars().str.to_lowercase().is_in(["1", "1.0", "true", "t", "yes", "y"])
+YES = ["true", "t", "yes", "y", "oui", "o", "x"]               # text values that mean 1; any non-zero number also means 1
+
+
+def flag(c):
+    v = pl.col(c).cast(pl.String).str.strip_chars().str.to_lowercase()
+    number = v.str.replace(",", ".").cast(pl.Float64, strict=False)
+    return (v.is_in(YES) | (number.fill_null(0) != 0)).fill_null(False)
+
+
+
 lf = lf.with_columns(pl.col("amount").cast(pl.Float64), date, flag("sample").alias("sample"),
                      flag("orig_psp").alias("orig_psp"), flag("dst_psp").alias("dst_psp"),
                      pl.col("psp").cast(pl.String).str.strip_chars().replace("", None))
@@ -56,5 +74,11 @@ CREATE INDEX idx_dst ON edges(dst_account);
 """)
 print(con.execute("SELECT (SELECT COUNT(*) FROM 'transactions.parquet'), (SELECT COUNT(*) FROM edges), (SELECT COUNT(*) FROM accounts)").fetchone(),
       "= transactions, pairs, accounts")
+print("Rows read as: PSP name present / sender's PSP / receiver's PSP / sample =",
+      con.execute("SELECT COUNT(psp), COUNT(*) FILTER (orig_psp), COUNT(*) FILTER (dst_psp), COUNT(*) FILTER (sample) "
+                  "FROM 'transactions.parquet'").fetchone())
+if con.execute("SELECT COUNT(*) FROM accounts").fetchone()[0] == 0:
+    print("WARNING: no account has a PSP. Check the values printed above: a PSP name is needed, and orig_psp / dst_psp\n"
+          f"         must be 1 (or one of {YES}) for the side the PSP belongs to.")
 con.close()
 os.replace(TMP, DB)   # the running app notices the new file and reloads it
