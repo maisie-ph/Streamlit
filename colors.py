@@ -1,44 +1,46 @@
-"""All colour rules of the graph. To add a rule: write a function node -> colour, register it in MODES.
+"""All colour rules of the graph. Edit the colours or the rules here; app.py only calls `node_color` and shows `LEGEND`.
 
-Each function receives `n`, a dict describing one account of the graph:
-    n["psp"]     set of PSP names of the account        n["hops"]    distance from the searched account (0 = itself)
-    n["amount"]  total amount of its connections shown  n["is_chosen"]  True for the searched account
-and `ctx`: {"psp": selected PSP, "max_amount": biggest n["amount"] in the graph}.
-It returns a hex colour. The legend text is the second element in MODES.
+Rules, checked from top to bottom (the first that matches wins):
+    1. the account belongs to the PSP chosen in the filter      -> red
+    2. the account belongs to another PSP                       -> yellow
+    3. any other account (not at a PSP), flagged as sample      -> dark blue
+    4. any other account (not at a PSP), not a sample           -> light blue
+
+Each account is described by `n`, a dict:
+    n["psp"]        set of PSP names of the account (empty if it is not at a PSP)
+    n["sample"]     True if the account is in at least one sample transaction (as sender or receiver)
+    n["is_chosen"]  True for the searched account
+and `ctx` = {"psp": the PSP chosen in the filter}.
 """
-import math
 
-RED, YELLOW, ORANGE, BLUE, GREY = "#e4572e", "#f2c230", "#f28e2b", "#4c78a8", "#bbbbbb"
-PSP_COLORS = {}          # optional colour per PSP name, e.g. {"PSP3": "#2ca02c"}
+# --- page
+SIDEBAR_BG = "#14532d"     # sidebar background (dark green)
+SIDEBAR_TEXT = "#ffffff"   # sidebar titles and labels (white)
+SIDEBAR_TITLE_SIZE = "30px"   # "Filters" at the top of the sidebar
+SIDEBAR_LABEL_SIZE = "18px"   # titles above each filter (PSP, Account, Transactions, time window)
+LEGEND_BORDER = "#d0d7d2"   # border of the "Colour code" box above the graph
+LEGEND_TITLE = SIDEBAR_BG    # its title (same green as the sidebar)
+
+# --- nodes
+RED = "#e03b3b"
+YELLOW = "#f5c518"
+DARK_BLUE = "#1d4e89"
+LIGHT_BLUE = "#9cc9ec"
+
+# --- edges
+SAMPLE_EDGE = "#2ca02c"   # connections with sample transactions (green); the others stay grey
+
+LEGEND = [   # (colour, text) shown above the graph, in this order
+    (RED, "selected PSP"),
+    (YELLOW, "other PSP"),
+    (DARK_BLUE, "no PSP, sample"),
+    (LIGHT_BLUE, "no PSP, not sample"),
+]
 
 
-def by_psp(n, ctx):
+def node_color(n, ctx):
     if ctx["psp"] in n["psp"]:
         return RED
-    return next((PSP_COLORS[p] for p in sorted(n["psp"]) if p in PSP_COLORS), YELLOW)
-
-
-def by_hops(n, ctx):
-    if n["is_chosen"]:
-        return RED
-    return ORANGE if n["hops"] == 1 else BLUE          # direct = 1 hop, indirect = 2 hops or more
-
-
-def by_amount(n, ctx):
-    """Light yellow -> red on a log scale: small amounts pale, the biggest one in the graph red."""
-    if ctx["max_amount"] <= 0:
-        return GREY
-    t = math.log1p(n["amount"]) / math.log1p(ctx["max_amount"])
-    lo, hi = (255, 240, 170), (200, 30, 30)
-    return "#%02x%02x%02x" % tuple(int(a + (b - a) * t) for a, b in zip(lo, hi))
-
-
-# --- to add a risk flag: put a `risk` value in the node dict (app.py) and write, for example:
-# def by_risk(n, ctx):
-#     return RED if n["risk"] else GREY
-
-MODES = {   # name shown in the app: (function, legend)
-    "PSP": (by_psp, "red = selected PSP, yellow = other PSP"),
-    "Direct / indirect": (by_hops, "red = searched account, orange = direct connection, blue = indirect"),
-    "Amount": (by_amount, "pale yellow = small amount, red = biggest amount of the graph"),
-}
+    if n["psp"]:
+        return YELLOW
+    return DARK_BLUE if n["sample"] else LIGHT_BLUE
