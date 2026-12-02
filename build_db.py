@@ -8,8 +8,9 @@ import polars as pl
 # ---- EDIT THIS BLOCK ---------------------------------------------------------------------------
 SOURCE = "data/transactions.csv"      # your file (.csv or .parquet)
 COLUMNS = {                           # your column name  ->  standard name (left side = YOUR names)
-    "psp": "psp",                      # PSP of the sending account
-    "dst_psp": "dst_psp",              # PSP of the receiving account (empty if it is not at a PSP)
+    "psp": "psp",                      # PSP name of the transaction (empty if the transaction has no PSP)
+    "orig_psp": "orig_psp",            # 1 = that PSP is the sender's, 0 = not
+    "dst_psp": "dst_psp",              # 1 = that PSP is the receiver's, 0 = not (both can be 1)
     "is_sample": "sample",             # 1 = the transaction is in the sample (sender AND receiver), 0 = not
     "src_account": "src_account",
     "src_name": "src_name",
@@ -23,9 +24,10 @@ COLUMNS = {                           # your column name  ->  standard name (lef
 lf = pl.scan_csv(SOURCE, infer_schema_length=10000) if SOURCE.endswith(".csv") else pl.scan_parquet(SOURCE)
 lf = lf.select(list(COLUMNS)).rename(COLUMNS)
 date = pl.col("date").str.to_date(strict=False) if lf.collect_schema()["date"] == pl.String else pl.col("date").cast(pl.Date)
-sample = pl.col("sample").cast(pl.String).str.strip_chars().str.to_lowercase().is_in(["1", "1.0", "true", "t", "yes", "y"])
-lf = lf.with_columns(pl.col("amount").cast(pl.Float64), date, sample.alias("sample"),
-                     pl.col("dst_psp").cast(pl.String).str.strip_chars().replace("", None))
+flag = lambda c: pl.col(c).cast(pl.String).str.strip_chars().str.to_lowercase().is_in(["1", "1.0", "true", "t", "yes", "y"])
+lf = lf.with_columns(pl.col("amount").cast(pl.Float64), date, flag("sample").alias("sample"),
+                     flag("orig_psp").alias("orig_psp"), flag("dst_psp").alias("dst_psp"),
+                     pl.col("psp").cast(pl.String).str.strip_chars().replace("", None))
 lf.sink_parquet("transactions.parquet")                      # Polars: streaming, never loads everything
 
 DB, TMP = "network.duckdb", "network.duckdb.tmp"   # built in a temporary file, swapped in at the end: works while the app runs
@@ -39,10 +41,10 @@ SELECT src_account, dst_account, date_trunc('month', date)::DATE AS month, sampl
        COUNT(*) AS n_tx, SUM(amount) AS amount
 FROM 'transactions.parquet' GROUP BY src_account, dst_account, month, sample;
 
-CREATE OR REPLACE TABLE accounts AS                           -- one row per (PSP, account): senders via psp, receivers via dst_psp
-SELECT psp, src_account AS account, ANY_VALUE(src_name) AS name FROM 'transactions.parquet' WHERE psp IS NOT NULL GROUP BY 1, 2
+CREATE OR REPLACE TABLE accounts AS                           -- one row per (PSP, account): the sender when orig_psp = 1, the receiver when dst_psp = 1
+SELECT psp, src_account AS account, ANY_VALUE(src_name) AS name FROM 'transactions.parquet' WHERE psp IS NOT NULL AND orig_psp GROUP BY 1, 2
 UNION
-SELECT dst_psp, dst_account, ANY_VALUE(dst_name) FROM 'transactions.parquet' WHERE dst_psp IS NOT NULL GROUP BY 1, 2;
+SELECT psp, dst_account, ANY_VALUE(dst_name) FROM 'transactions.parquet' WHERE psp IS NOT NULL AND dst_psp GROUP BY 1, 2;
 
 CREATE OR REPLACE TABLE samples AS                            -- accounts in at least one sample transaction (as sender or receiver)
 SELECT src_account AS account FROM 'transactions.parquet' WHERE sample
