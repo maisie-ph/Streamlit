@@ -1,12 +1,16 @@
 """Run once (and again whenever the data changes):  python build_db.py
 Reads the 2M transactions with Polars, writes Parquet, then builds the DuckDB database used by the app."""
+import os
+
 import duckdb
 import polars as pl
 
 # ---- EDIT THIS BLOCK ---------------------------------------------------------------------------
 SOURCE = "data/transactions.csv"      # your file (.csv or .parquet)
 COLUMNS = {                           # your column name  ->  standard name (left side = YOUR names)
-    "psp": "psp",
+    "psp": "psp",                      # PSP of the sending account
+    "dst_psp": "dst_psp",              # PSP of the receiving account (empty if it is not at a PSP)
+    "is_sample": "sample",             # 1 = the transaction is in the sample (sender AND receiver), 0 = not
     "src_account": "src_account",
     "src_name": "src_name",
     "dst_account": "dst_account",
@@ -19,23 +23,36 @@ COLUMNS = {                           # your column name  ->  standard name (lef
 lf = pl.scan_csv(SOURCE, infer_schema_length=10000) if SOURCE.endswith(".csv") else pl.scan_parquet(SOURCE)
 lf = lf.select(list(COLUMNS)).rename(COLUMNS)
 date = pl.col("date").str.to_date(strict=False) if lf.collect_schema()["date"] == pl.String else pl.col("date").cast(pl.Date)
-lf = lf.with_columns(pl.col("amount").cast(pl.Float64), date)
+sample = pl.col("sample").cast(pl.String).str.strip_chars().str.to_lowercase().is_in(["1", "1.0", "true", "t", "yes", "y"])
+lf = lf.with_columns(pl.col("amount").cast(pl.Float64), date, sample.alias("sample"),
+                     pl.col("dst_psp").cast(pl.String).str.strip_chars().replace("", None))
 lf.sink_parquet("transactions.parquet")                      # Polars: streaming, never loads everything
 
-con = duckdb.connect("network.duckdb")
+DB, TMP = "network.duckdb", "network.duckdb.tmp"   # built in a temporary file, swapped in at the end: works while the app runs
+for f in (TMP, TMP + ".wal"):
+    if os.path.exists(f):
+        os.remove(f)
+con = duckdb.connect(TMP)
 con.execute("""
-CREATE OR REPLACE TABLE edges AS                              -- one row per pair of accounts and month
-SELECT src_account, dst_account, date_trunc('month', date)::DATE AS month, ANY_VALUE(src_name) AS src_name, ANY_VALUE(dst_name) AS dst_name,
+CREATE OR REPLACE TABLE edges AS                              -- one row per pair of accounts, month and sample flag
+SELECT src_account, dst_account, date_trunc('month', date)::DATE AS month, sample, ANY_VALUE(src_name) AS src_name, ANY_VALUE(dst_name) AS dst_name,
        COUNT(*) AS n_tx, SUM(amount) AS amount
-FROM 'transactions.parquet' GROUP BY src_account, dst_account, month;
+FROM 'transactions.parquet' GROUP BY src_account, dst_account, month, sample;
 
-CREATE OR REPLACE TABLE accounts AS                           -- one row per (PSP, account)
-SELECT psp, src_account AS account, ANY_VALUE(src_name) AS name FROM 'transactions.parquet' GROUP BY 1, 2
+CREATE OR REPLACE TABLE accounts AS                           -- one row per (PSP, account): senders via psp, receivers via dst_psp
+SELECT psp, src_account AS account, ANY_VALUE(src_name) AS name FROM 'transactions.parquet' WHERE psp IS NOT NULL GROUP BY 1, 2
 UNION
-SELECT psp, dst_account, ANY_VALUE(dst_name) FROM 'transactions.parquet' GROUP BY 1, 2;
+SELECT dst_psp, dst_account, ANY_VALUE(dst_name) FROM 'transactions.parquet' WHERE dst_psp IS NOT NULL GROUP BY 1, 2;
+
+CREATE OR REPLACE TABLE samples AS                            -- accounts in at least one sample transaction (as sender or receiver)
+SELECT src_account AS account FROM 'transactions.parquet' WHERE sample
+UNION
+SELECT dst_account FROM 'transactions.parquet' WHERE sample;
 
 CREATE INDEX idx_src ON edges(src_account);
 CREATE INDEX idx_dst ON edges(dst_account);
 """)
 print(con.execute("SELECT (SELECT COUNT(*) FROM 'transactions.parquet'), (SELECT COUNT(*) FROM edges), (SELECT COUNT(*) FROM accounts)").fetchone(),
       "= transactions, pairs, accounts")
+con.close()
+os.replace(TMP, DB)   # the running app notices the new file and reloads it
