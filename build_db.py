@@ -16,7 +16,9 @@ COLUMNS = {                           # your column name  ->  standard name (lef
     "src_name": "src_name",
     "dst_account": "dst_account",
     "dst_name": "dst_name",
-    "id_pair": "id_pair",              # text: originator name + beneficiary name (one pair of the transaction)
+    "orig_party_key": "src_party",     # text: party key of the sender (originator)
+    "bene_party_key": "dst_party",     # text: party key of the receiver (beneficiary)
+    "id_pair": "id_pair",              # text: orig_party_key + bene_party_key (the pair of the transaction)
     "amount": "amount",
     "date": "date",                    # transaction date
 }
@@ -29,6 +31,7 @@ date = pl.col("date").str.to_date(strict=False) if lf.collect_schema()["date"] =
 is_one = lambda c: (pl.col(c).cast(pl.Int8) == 1).alias(c)   # 0/1 columns -> True/False
 lf = lf.with_columns(
     pl.col("psp").cast(pl.String).str.strip_chars().replace("", None),   # empty PSP name = no PSP
+    pl.col("src_party").cast(pl.String), pl.col("dst_party").cast(pl.String), pl.col("id_pair").cast(pl.String),
     is_one("orig_psp"), is_one("dst_psp"), is_one("sample"),
     pl.col("amount").cast(pl.Float64), date,
 )
@@ -46,16 +49,26 @@ SELECT src_account, dst_account, date_trunc('month', date)::DATE AS month, sampl
 FROM 'transactions.parquet' GROUP BY src_account, dst_account, month, sample;
 
 CREATE OR REPLACE TABLE accounts AS                           -- one row per (PSP, account): sender AND receiver of every transaction linked to the PSP
-SELECT psp, src_account AS account, ANY_VALUE(src_name) AS name FROM 'transactions.parquet' WHERE psp IS NOT NULL AND (orig_psp OR dst_psp) GROUP BY 1, 2
-UNION
-SELECT psp, dst_account, ANY_VALUE(dst_name) FROM 'transactions.parquet' WHERE psp IS NOT NULL AND (orig_psp OR dst_psp) GROUP BY 1, 2;
+SELECT psp, account, ANY_VALUE(name) AS name, ANY_VALUE(party) AS party FROM (
+    SELECT psp, src_account AS account, src_name AS name, src_party AS party FROM 'transactions.parquet' WHERE psp IS NOT NULL AND (orig_psp OR dst_psp)
+    UNION ALL
+    SELECT psp, dst_account, dst_name, dst_party FROM 'transactions.parquet' WHERE psp IS NOT NULL AND (orig_psp OR dst_psp))
+GROUP BY 1, 2;
 
-CREATE OR REPLACE TABLE pair_accounts AS                      -- one row per (pair, account): the accounts that appear in each id_pair
-SELECT id_pair, src_account AS account, ANY_VALUE(src_name) AS name FROM 'transactions.parquet' WHERE id_pair IS NOT NULL GROUP BY 1, 2
+CREATE OR REPLACE TABLE pair_accounts AS                      -- one row per (PSP, pair, account): the accounts of each id_pair, in that PSP's transactions
+SELECT psp, id_pair, src_account AS account FROM 'transactions.parquet' WHERE psp IS NOT NULL AND (orig_psp OR dst_psp) AND id_pair IS NOT NULL
 UNION
-SELECT id_pair, dst_account, ANY_VALUE(dst_name) FROM 'transactions.parquet' WHERE id_pair IS NOT NULL GROUP BY 1, 2;
-CREATE INDEX idx_pair_account ON pair_accounts(account);
-CREATE INDEX idx_pair ON pair_accounts(id_pair);
+SELECT psp, id_pair, dst_account FROM 'transactions.parquet' WHERE psp IS NOT NULL AND (orig_psp OR dst_psp) AND id_pair IS NOT NULL;
+CREATE INDEX idx_pair_account ON pair_accounts(psp, account);
+CREATE INDEX idx_pair ON pair_accounts(psp, id_pair);
+
+CREATE OR REPLACE TABLE pairs AS                              -- names of each pair, to show it in plain words
+SELECT id_pair, ANY_VALUE(src_name) AS src_name, ANY_VALUE(dst_name) AS dst_name FROM 'transactions.parquet' WHERE id_pair IS NOT NULL GROUP BY 1;
+
+CREATE OR REPLACE TABLE parties AS                            -- party key of every account (also accounts outside any PSP)
+SELECT account, ANY_VALUE(party) AS party FROM (
+    SELECT src_account AS account, src_party AS party FROM 'transactions.parquet'
+    UNION ALL SELECT dst_account, dst_party FROM 'transactions.parquet') GROUP BY 1;
 
 CREATE OR REPLACE TABLE samples AS                            -- accounts in at least one sample transaction (as sender or receiver)
 SELECT src_account AS account FROM 'transactions.parquet' WHERE sample
