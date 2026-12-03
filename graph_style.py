@@ -5,22 +5,25 @@ import math
 OPTIONS = {
     "nodes": {
         "shape": "dot",
-        "borderWidth": 1,
-        "scaling": {"min": 12, "max": 55, "label": {"enabled": True, "min": 16, "max": 34, "drawThreshold": 1, "maxVisible": 40}},
-        "font": {"size": 14, "face": "Helvetica, Arial, sans-serif", "color": "#222222", "strokeWidth": 4, "strokeColor": "#ffffff"},
-        "shadow": {"enabled": True, "size": 6, "x": 0, "y": 2, "color": "rgba(0,0,0,0.18)"},
+        "borderWidth": 1.5,
+        "scaling": {"min": 14, "max": 36, "label": {"enabled": False}},        # node size follows its number of connections
+        "font": {"size": 20, "face": "Helvetica, Arial, sans-serif", "color": "#2b2b2b", "strokeWidth": 3, "strokeColor": "#ffffff",
+                 "vadjust": -3},
+        "shadow": {"enabled": True, "size": 4, "x": 0, "y": 1, "color": "rgba(0,0,0,0.12)"},
     },
     "edges": {
-        "color": {"color": "rgba(120,130,150,0.35)", "highlight": "#222222", "hover": "#222222"},
-        "arrows": {"to": {"enabled": True, "scaleFactor": 0.45}},
-        "smooth": {"enabled": True, "type": "continuous"},
-        "scaling": {"min": 1, "max": 7},
-        "selectionWidth": 2,
+        "color": {"color": "rgba(140,150,165,0.45)", "highlight": "#1f2937", "hover": "#1f2937"},
+        "arrows": {"to": {"enabled": True, "scaleFactor": 0.5}},
+        "arrowStrikethrough": False,
+        "smooth": {"enabled": True, "type": "curvedCW", "roundness": 0.12},  # A->B and B->A curve apart instead of overlapping
+        "scaling": {"min": 1, "max": 5},                                 # edge width follows the amount
+        "selectionWidth": 1.5,
+        "hoverWidth": 0.5,
     },
     "physics": {
         "solver": "forceAtlas2Based",
-        "forceAtlas2Based": {"gravitationalConstant": -70, "centralGravity": 0.012, "springLength": 120,
-                             "springConstant": 0.06, "damping": 0.6, "avoidOverlap": 0.6},
+        "forceAtlas2Based": {"gravitationalConstant": -110, "centralGravity": 0.008, "springLength": 140,
+                             "springConstant": 0.05, "damping": 0.6, "avoidOverlap": 1},
         "stabilization": {"enabled": True, "iterations": 1000, "updateInterval": 25, "fit": True},   # layout computed before showing
         "minVelocity": 0.75,
     },
@@ -29,7 +32,10 @@ OPTIONS = {
                     "zoomView": True, "multiselect": False},
 }
 
-N_LABELS = 25   # only the biggest accounts get a permanent label (the others show their name on hover)
+N_LABELS = 12   # only the pair and the best connected accounts get a permanent label (the others show their name on hover)
+PAIR_FONT = {"size": 24, "color": "#000000", "strokeWidth": 4, "strokeColor": "#ffffff", "bold": {"mod": "bold"}}   # names of the pair
+PAIR_BORDER = 4   # black ring around the accounts of the pair
+EDGE_OPACITY = 0.8   # coloured (sample) edges
 
 
 FREEZE_AFTER_LAYOUT = False  # True: physics off after the layout (a dragged node moves alone)
