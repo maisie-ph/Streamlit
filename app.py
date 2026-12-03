@@ -8,7 +8,9 @@ from pyvis.network import Network
 
 from useful_functions import colors, graph_style, timeline
 
-MAX_NODES = 500   # the graph stops growing beyond this, so the browser never gets overloaded
+MAX_NODES = 500     # the graph stops growing beyond this, so the browser never gets overloaded
+MAX_HOPS = 2        # routes from the pair to the PSP, when the time window is a single month
+EXPLORE_MAX = 20000 # safety limit on the accounts explored to find the routes
 
 st.set_page_config(page_title="Network", layout="wide", initial_sidebar_state="expanded")
 st.title("Network")
@@ -62,7 +64,7 @@ def sql(query, params=()):
 # 1. PSP
 psp = st.sidebar.selectbox("PSP", [r[0] for r in sql("SELECT DISTINCT psp FROM accounts ORDER BY 1")])
 
-# 2. account (name or number)
+# 2. account linked to this PSP (sender or receiver of one of its transactions), by name or number
 text = st.sidebar.text_input("Search account", placeholder="Name or number, or part of it")
 found = sql("SELECT account, name FROM accounts WHERE psp = ? AND (account ILIKE ? OR name ILIKE ?) ORDER BY name LIMIT 100",
             (psp, f"%{text}%", f"%{text}%"))
@@ -71,7 +73,14 @@ if not found:
     st.stop()
 account = st.sidebar.selectbox("Account", [a for a, _ in found], format_func=lambda a: f"{dict(found)[a]} - {a}")
 
-# 3. time: Sample = last month's sample only; All transactions = a time window (two handles) over the months
+# 3. pair: only the pairs this account appears in
+pairs = [r[0] for r in sql("SELECT DISTINCT id_pair FROM pair_accounts WHERE account = ? ORDER BY 1", (account,))]
+if not pairs:
+    st.info("This account does not appear in any pair.")
+    st.stop()
+pair = st.sidebar.selectbox(f"Pair ({len(pairs):,})", pairs)
+
+# 4. time: Sample = last month's sample only; All transactions = a time window (two handles) over the months
 all_months = [r[0] for r in sql("SELECT DISTINCT month FROM edges ORDER BY 1")]
 last = all_months[-1]
 with st.sidebar:
@@ -79,6 +88,7 @@ with st.sidebar:
     start, end = (last, last) if sample_only else timeline.window_slider(all_months)
 view = f"{last:%b %Y}, sample" if sample_only else \
        (f"{start:%b} to {end:%b %Y}" if start < end else f"{end:%b %Y}") + ", all transactions"
+max_hops = MAX_HOPS if start == end else None    # one month: routes of at most MAX_HOPS; wider window: no limit
 
 # sample only filters the last month (earlier months were not sampled); `has_sample` = the connection has sample transactions (drawn green)
 EDGE_SQL = ("SELECT src_account, ANY_VALUE(src_name), dst_account, ANY_VALUE(dst_name), SUM(n_tx), SUM(amount), "
@@ -86,32 +96,51 @@ EDGE_SQL = ("SELECT src_account, ANY_VALUE(src_name), dst_account, ANY_VALUE(dst
             "FROM edges WHERE month BETWEEN ? AND ? AND (sample OR NOT ? OR month < ?) AND {where} GROUP BY src_account, dst_account")
 STEP = (last, start, end, sample_only, last)
 
-# 4. graph: every direct and indirect connection inside the step chosen (walk outwards until nothing new, or MAX_NODES)
-nodes, frontier, edges, capped = {account}, {account}, {}, False
-while frontier and not capped:
+# 5. graph: the pair, and the shortest routes from the pair to the other accounts of the PSP
+seeds = dict(sql("SELECT account, ANY_VALUE(name) FROM pair_accounts WHERE id_pair = ? GROUP BY 1", (pair,)))
+psp_accounts = {r[0] for r in sql("SELECT account FROM accounts WHERE psp = ?", (psp,))}
+dist, parents, names = {a: 0 for a in seeds}, {}, dict(seeds)
+frontier, depth = set(seeds), 0
+while frontier and (max_hops is None or depth < max_hops) and len(dist) < EXPLORE_MAX:
     marks = ",".join("?" * len(frontier))
     rows = sql(EDGE_SQL.format(where=f"(src_account IN ({marks}) OR dst_account IN ({marks}))"),
                (*STEP, *sorted(frontier), *sorted(frontier)))
-    frontier = set()
-    for s, sn, d, dn, n, amt, has_sample in rows:
-        edges[(s, d)] = (sn, dn, n, amt, has_sample)
-        for x in (s, d):
-            if x not in nodes:
-                if len(nodes) >= MAX_NODES:
-                    capped = True
-                else:
-                    nodes.add(x)
-                    frontier.add(x)
-if capped:   # the walk stopped before querying the last accounts it added: fetch every connection between the kept accounts
-    marks = ",".join("?" * len(nodes))
-    edges = {(s, d): (sn, dn, n, amt, has_sample) for s, sn, d, dn, n, amt, has_sample in sql(
-        EDGE_SQL.format(where=f"src_account IN ({marks}) AND dst_account IN ({marks})"), (*STEP, *sorted(nodes), *sorted(nodes)))}
+    depth, nxt = depth + 1, set()
+    for s, sn, d, dn, *_ in rows:
+        names.setdefault(s, sn); names.setdefault(d, dn)
+        for x, y in ((s, d), (d, s)):              # walk the connection in both directions
+            if x in frontier:
+                if y not in dist:
+                    dist[y], parents[y] = depth, {x}
+                    nxt.add(y)
+                elif dist[y] == depth:
+                    parents[y].add(x)
+    frontier = nxt
+targets = sorted((a for a in dist if a in psp_accounts and a not in seeds), key=lambda a: (dist[a], a))
+nodes, capped = set(seeds), False
+for t in targets:                                  # nearest PSP accounts first, each with every shortest route to it
+    route, todo = set(), [t]
+    while todo:
+        x = todo.pop()
+        if x not in route and x not in nodes:
+            route.add(x)
+            todo.extend(parents.get(x, ()))
+    if len(nodes) + len(route) > MAX_NODES:
+        capped = True
+        break
+    nodes |= route
+marks = ",".join("?" * len(nodes))
+edges = {(s, d): (sn, dn, n, amt, has_sample) for s, sn, d, dn, n, amt, has_sample in sql(
+    EDGE_SQL.format(where=f"src_account IN ({marks}) AND dst_account IN ({marks})"), (*STEP, *sorted(nodes), *sorted(nodes)))}
+hops_text = f"up to {max_hops} hops" if max_hops else "no hop limit"
 if not edges:
     hints = ["choose \"All transactions\""] if sample_only else (["widen the time window"] if (start, end) != (all_months[0], last) else [])
-    st.info(f"This account has no transaction in: {view}." + (f" To see more, {' or '.join(hints)}." if hints else ""))
+    st.info(f"This pair has no transaction in: {view}." + (f" To see more, {' or '.join(hints)}." if hints else ""))
     st.stop()
+if not targets:
+    st.info(f"No other account of {psp} is connected to this pair ({hops_text}, {view}). Only the pair is shown.")
 if capped:
-    st.warning(f"This account is connected to more than {MAX_NODES} accounts: the graph is cut at {MAX_NODES}.")
+    st.warning(f"More than {MAX_NODES} accounts on the routes to {psp}: the nearest ones are shown.")
 
 # what the colour rules need to know about each account
 marks = ",".join("?" * len(nodes))
@@ -119,7 +148,7 @@ psps = {}
 for acc, p in sql(f"SELECT account, psp FROM accounts WHERE account IN ({marks})", tuple(sorted(nodes))):
     psps.setdefault(acc, set()).add(p)
 samples = {r[0] for r in sql(f"SELECT account FROM samples WHERE account IN ({marks})", tuple(sorted(nodes)))}
-info = {a: {"psp": psps.get(a, set()), "sample": a in samples, "is_chosen": a == account} for a in nodes}
+info = {a: {"psp": psps.get(a, set()), "sample": a in samples, "is_chosen": a in seeds} for a in nodes}
 ctx = {"psp": psp}
 colour = {a: colors.node_color(info[a], ctx) for a in nodes}
 
@@ -133,31 +162,33 @@ mark = '<span style="display:inline-block;{};margin-right:7px;vertical-align:mid
 dot = lambda style: mark.format("width:13px;height:13px;border-radius:50%;" + style)
 line = lambda c: mark.format(f"width:22px;height:4px;border-radius:2px;background:{c}")
 accounts = [item.format(dot(f"background:{c}"), f"{text} ({count[c]:,})") for c, text in colors.LEGEND]
-accounts.append(item.format(dot("border:3px solid #000;width:9px;height:9px"), "searched account"))
+accounts.append(item.format(dot("border:3px solid #000;width:9px;height:9px"), "selected pair"))
 links = ([item.format(line(colors.SAMPLE_EDGE), f"sample transactions ({n_sample:,})")] if n_sample else []) + \
         ([item.format(line(graph_style.OPTIONS["edges"]["color"]["color"]), f"other transactions ({n_other:,})")] if n_other else [])
 row = '<div style="margin-top:6px"><span style="display:inline-block;width:105px;font-weight:600">{}</span>{}</div>'
 st.markdown(f"""<div style="border:1px solid {colors.LEGEND_BORDER};border-radius:10px;padding:12px 18px 14px;margin-bottom:10px">
 <div style="font-weight:700;font-size:17px;color:{colors.LEGEND_TITLE}">Colour code</div>
 {row.format("Accounts", "".join(accounts))}{row.format("Connections", "".join(links))}</div>""", unsafe_allow_html=True)
-st.caption(f"{view}: {len(nodes):,} accounts, {len(edges):,} connections" + (f" ({n_sample:,} with sample transactions)" if n_sample else ""))
+st.caption(f"{view}, routes to {psp} {hops_text}: {len(nodes):,} accounts ({len(targets) if not capped else 'nearest'} of {psp}), "
+           f"{len(edges):,} connections" + (f" ({n_sample:,} with sample transactions)" if n_sample else ""))
 
 degree = {}
 for s_, d_ in edges:
     degree[s_] = degree.get(s_, 0) + 1
     degree[d_] = degree.get(d_, 0) + 1
-shown = graph_style.labelled(degree, account)
+shown = graph_style.labelled(degree, account) | set(seeds)
 
 net = Network(height="780px", width="100%", directed=True, cdn_resources="in_line", bgcolor="#ffffff")
 net.set_options(graph_style.options_json())
 for acc in nodes:
-    name = next(v[0] if k[0] == acc else v[1] for k, v in edges.items() if acc in k)
+    name = names.get(acc, acc)
     net.add_node(acc, label=str(name) if acc in shown else " ", title=f"{name}\n{acc}\nPSP: {', '.join(sorted(psps.get(acc, []))) or 'none'}"
-                 f"\nsample: {'yes' if info[acc]['sample'] else 'no'}\nconnections: {degree.get(acc, 0)}",
-                 color={"background": colour[acc], "border": "#000000" if acc == account else "#ffffff",
+                 f"\nsample: {'yes' if info[acc]['sample'] else 'no'}\nconnections: {degree.get(acc, 0)}"
+                 + ("\nin the selected pair" if acc in seeds else f"\nhops from the pair: {dist[acc]}"),
+                 color={"background": colour[acc], "border": "#000000" if acc in seeds else "#ffffff",
                         "highlight": {"background": colour[acc], "border": "#000000"},
                         "hover": {"background": colour[acc], "border": "#000000"}},
-                 borderWidth=5 if acc == account else 1, value=max(degree.values()) if acc == account else degree.get(acc, 1))
+                 borderWidth=5 if acc in seeds else 1, value=max(degree.values(), default=1) if acc in seeds else degree.get(acc, 1))
 for (s, d), (sn, dn, n, amt, has_sample) in edges.items():
     net.add_edge(s, d, title=f"{n:,} transactions, {amt:,.0f}", value=graph_style.edge_value(amt),
                  color=colors.SAMPLE_EDGE if has_sample else None, width=None)
