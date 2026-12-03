@@ -64,21 +64,25 @@ def sql(query, params=()):
 # 1. PSP
 psp = st.sidebar.selectbox("PSP", [r[0] for r in sql("SELECT DISTINCT psp FROM accounts ORDER BY 1")])
 
-# 2. account linked to this PSP (sender or receiver of one of its transactions), by name or number
-text = st.sidebar.text_input("Search account", placeholder="Name or number, or part of it")
-found = sql("SELECT account, name FROM accounts WHERE psp = ? AND (account ILIKE ? OR name ILIKE ?) ORDER BY name LIMIT 100",
-            (psp, f"%{text}%", f"%{text}%"))
+# 2. account linked to this PSP (sender or receiver of one of its transactions), by account number or party key
+text = st.sidebar.text_input("Search account", placeholder="Number or party key (or part)")
+like = f"%{text}%"
+found = sql("SELECT account, party, name FROM accounts WHERE psp = ? AND (account ILIKE ? OR party ILIKE ?) ORDER BY account LIMIT 100",
+            (psp, like, like))
 if not found:
     st.info("No account found for this PSP.")
     st.stop()
-account = st.sidebar.selectbox("Account", [a for a, _ in found], format_func=lambda a: f"{dict(found)[a]} - {a}")
+party_of = {a: p for a, p, _ in found}
+account = st.sidebar.selectbox("Account (number - party key)", list(party_of), format_func=lambda a: f"{a} - {party_of[a]}")
 
-# 3. pair: only the pairs this account appears in
-pairs = [r[0] for r in sql("SELECT DISTINCT id_pair FROM pair_accounts WHERE account = ? ORDER BY 1", (account,))]
-if not pairs:
-    st.info("This account does not appear in any pair.")
+# 3. pair: only the pairs of this PSP's transactions that involve this account (shown with the two names)
+pair_rows = sql("SELECT p.id_pair, n.src_name, n.dst_name FROM (SELECT DISTINCT id_pair FROM pair_accounts WHERE psp = ? AND account = ?) p "
+                "JOIN pairs n USING (id_pair) ORDER BY 1", (psp, account))
+if not pair_rows:
+    st.info("This account does not appear in any pair of this PSP.")
     st.stop()
-pair = st.sidebar.selectbox(f"Pair ({len(pairs):,})", pairs)
+pair_names = {p: f"{sn} → {dn}" for p, sn, dn in pair_rows}
+pair = st.sidebar.selectbox(f"Pair ({len(pair_rows):,})", list(pair_names), format_func=lambda p: f"{pair_names[p]}  ({p})")
 
 # 4. time: Sample = last month's sample only; All transactions = a time window (two handles) over the months
 all_months = [r[0] for r in sql("SELECT DISTINCT month FROM edges ORDER BY 1")]
@@ -97,7 +101,8 @@ EDGE_SQL = ("SELECT src_account, ANY_VALUE(src_name), dst_account, ANY_VALUE(dst
 STEP = (last, start, end, sample_only, last)
 
 # 5. graph: the pair, and the shortest routes from the pair to the other accounts of the PSP
-seeds = dict(sql("SELECT account, ANY_VALUE(name) FROM pair_accounts WHERE id_pair = ? GROUP BY 1", (pair,)))
+seeds = dict(sql("SELECT p.account, ANY_VALUE(a.name) FROM pair_accounts p LEFT JOIN accounts a ON a.account = p.account AND a.psp = p.psp "
+                 "WHERE p.psp = ? AND p.id_pair = ? GROUP BY 1", (psp, pair)))
 psp_accounts = {r[0] for r in sql("SELECT account FROM accounts WHERE psp = ?", (psp,))}
 dist, parents, names = {a: 0 for a in seeds}, {}, dict(seeds)
 frontier, depth = set(seeds), 0
@@ -148,6 +153,7 @@ psps = {}
 for acc, p in sql(f"SELECT account, psp FROM accounts WHERE account IN ({marks})", tuple(sorted(nodes))):
     psps.setdefault(acc, set()).add(p)
 samples = {r[0] for r in sql(f"SELECT account FROM samples WHERE account IN ({marks})", tuple(sorted(nodes)))}
+parties = dict(sql(f"SELECT account, party FROM parties WHERE account IN ({marks})", tuple(sorted(nodes))))
 info = {a: {"psp": psps.get(a, set()), "sample": a in samples, "is_chosen": a in seeds} for a in nodes}
 ctx = {"psp": psp}
 colour = {a: colors.node_color(info[a], ctx) for a in nodes}
@@ -182,16 +188,17 @@ net = Network(height="780px", width="100%", directed=True, cdn_resources="in_lin
 net.set_options(graph_style.options_json())
 for acc in nodes:
     name = names.get(acc, acc)
-    net.add_node(acc, label=str(name) if acc in shown else " ", title=f"{name}\n{acc}\nPSP: {', '.join(sorted(psps.get(acc, []))) or 'none'}"
+    net.add_node(acc, label=str(name) if acc in shown else " ", title=f"{name}\n{acc}\nparty key: {parties.get(acc, '-')}\nPSP: {', '.join(sorted(psps.get(acc, []))) or 'none'}"
                  f"\nsample: {'yes' if info[acc]['sample'] else 'no'}\nconnections: {degree.get(acc, 0)}"
                  + ("\nin the selected pair" if acc in seeds else f"\nhops from the pair: {dist[acc]}"),
                  color={"background": colour[acc], "border": "#000000" if acc in seeds else "#ffffff",
                         "highlight": {"background": colour[acc], "border": "#000000"},
                         "hover": {"background": colour[acc], "border": "#000000"}},
-                 borderWidth=5 if acc in seeds else 1, value=max(degree.values(), default=1) if acc in seeds else degree.get(acc, 1))
+                 borderWidth=graph_style.PAIR_BORDER if acc in seeds else 1.5, value=degree.get(acc, 1),
+                 **({"font": graph_style.PAIR_FONT} if acc in seeds else {}))
 for (s, d), (sn, dn, n, amt, has_sample) in edges.items():
     net.add_edge(s, d, title=f"{n:,} transactions, {amt:,.0f}", value=graph_style.edge_value(amt),
-                 color=colors.SAMPLE_EDGE if has_sample else None, width=None)
+                 color={"color": colors.SAMPLE_EDGE, "opacity": graph_style.EDGE_OPACITY} if has_sample else None, width=None)
 TOOLTIP_CSS = ("<style>div.vis-tooltip{white-space:pre-line;font-family:Helvetica,Arial,sans-serif;font-size:13px;line-height:1.45;"
                "background:#fff;border:1px solid #ddd;border-radius:6px;padding:8px 10px;box-shadow:0 4px 14px rgba(0,0,0,.15)}</style>")
 components.html(graph_style.add_freeze(net.generate_html().replace("</head>", TOOLTIP_CSS + "</head>", 1)), height=800)
