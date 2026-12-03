@@ -16,6 +16,7 @@ COLUMNS = {                           # your column name  ->  standard name (lef
     "src_name": "src_name",
     "dst_account": "dst_account",
     "dst_name": "dst_name",
+    "id_pair": "id_pair",              # text: originator name + beneficiary name (one pair of the transaction)
     "amount": "amount",
     "date": "date",                    # transaction date
 }
@@ -44,10 +45,17 @@ SELECT src_account, dst_account, date_trunc('month', date)::DATE AS month, sampl
        COUNT(*) AS n_tx, SUM(amount) AS amount
 FROM 'transactions.parquet' GROUP BY src_account, dst_account, month, sample;
 
-CREATE OR REPLACE TABLE accounts AS                           -- one row per (PSP, account): the sender when orig_psp = 1, the receiver when dst_psp = 1
-SELECT psp, src_account AS account, ANY_VALUE(src_name) AS name FROM 'transactions.parquet' WHERE psp IS NOT NULL AND orig_psp GROUP BY 1, 2
+CREATE OR REPLACE TABLE accounts AS                           -- one row per (PSP, account): sender AND receiver of every transaction linked to the PSP
+SELECT psp, src_account AS account, ANY_VALUE(src_name) AS name FROM 'transactions.parquet' WHERE psp IS NOT NULL AND (orig_psp OR dst_psp) GROUP BY 1, 2
 UNION
-SELECT psp, dst_account, ANY_VALUE(dst_name) FROM 'transactions.parquet' WHERE psp IS NOT NULL AND dst_psp GROUP BY 1, 2;
+SELECT psp, dst_account, ANY_VALUE(dst_name) FROM 'transactions.parquet' WHERE psp IS NOT NULL AND (orig_psp OR dst_psp) GROUP BY 1, 2;
+
+CREATE OR REPLACE TABLE pair_accounts AS                      -- one row per (pair, account): the accounts that appear in each id_pair
+SELECT id_pair, src_account AS account, ANY_VALUE(src_name) AS name FROM 'transactions.parquet' WHERE id_pair IS NOT NULL GROUP BY 1, 2
+UNION
+SELECT id_pair, dst_account, ANY_VALUE(dst_name) FROM 'transactions.parquet' WHERE id_pair IS NOT NULL GROUP BY 1, 2;
+CREATE INDEX idx_pair_account ON pair_accounts(account);
+CREATE INDEX idx_pair ON pair_accounts(id_pair);
 
 CREATE OR REPLACE TABLE samples AS                            -- accounts in at least one sample transaction (as sender or receiver)
 SELECT src_account AS account FROM 'transactions.parquet' WHERE sample
